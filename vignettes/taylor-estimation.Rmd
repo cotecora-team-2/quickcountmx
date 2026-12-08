@@ -1,0 +1,98 @@
+---
+title: "Taylor-series election estimates"
+output: rmarkdown::html_vignette
+vignette: >
+  %\VignetteIndexEntry{taylor-estimation}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r, include = FALSE}
+knitr::opts_chunk$set(
+  collapse = TRUE,
+  comment = "#>"
+)
+```
+
+```{r setup}
+library(quickcountmx)
+library(dplyr)
+```
+
+The Taylor-series estimator treats each polling station as one sampled unit
+and uses the full frame to supply stratum population sizes and the nominal-list
+count (`ln`) for each station.
+
+## Small stratified example
+
+The example below uses a stratified simple random sample without replacement
+across two strata.
+
+```{r}
+frame <- tibble::tibble(
+  station = 1:8,
+  stratum = rep(c("A", "B"), each = 4),
+  ln = c(80, 100, 120, 140, 110, 130, 150, 170),
+  party_a = c(10, 30, 50, 70, 20, 40, 60, 80),
+  party_b = c(90, 70, 50, 30, 80, 60, 40, 20)
+)
+
+sample <- frame[c(1, 2, 5, 6), ]
+estimates <- taylor_estimation(
+  sample,
+  stratum = stratum,
+  id_station = station,
+  sampling_frame = frame,
+  parties = party_a:party_b
+)
+estimates
+```
+
+## Example with the 2018 presidential election data
+
+`conteo_2018` contains station-level results for the 2018 Mexican presidential
+election across 350 strata (`estrato`). To use `taylor_estimation()`, ensure
+the sampling frame includes a numeric `ln` column (here renamed from
+`LISTA_NOMINAL_CASILLA`).
+
+```{r}
+frame_2018 <- conteo_2018 |>
+  mutate(
+    ln = LISTA_NOMINAL_CASILLA,
+    OTROS = CAND_IND_02 + CNR + VN
+  )
+
+sample_2018 <- select_sample_prop(
+  frame_2018,
+  stratum = estrato,
+  frac = 0.05,
+  seed = 2027
+)
+
+taylor_estimation(
+  sample_2018,
+  stratum = estrato,
+  id_station = CLAVE_CASILLA,
+  sampling_frame = frame_2018,
+  parties = c(AMLO, RAC, JAMK, OTROS)
+)
+```
+
+## Estimation notes
+
+- **Units and participation**: The `prop`, `std_error`, `inf`, and `sup`
+  columns are in percentage points. The `part` row estimates participation as
+  the estimated vote total divided by the estimated nominal total, using `ln`
+  joined from the full frame by station ID. Stations with `ln == 0` (such as
+  *casillas especiales*) are kept as-is, contributing votes to the numerator and
+  `0` to the denominator, matching `ratio_estimation()`.
+- **Empty strata**: When every stratum in the frame has at least one observed
+  station, `taylor_estimation()` runs standard Taylor linearization with no
+  randomness. When one or more strata are empty, a warning is emitted: point
+  estimates are computed deterministically from the observed strata, and
+  standard errors combine `n_collapses` (default `30`) random empty-stratum
+  merges using Rubin's rules. Pass `seed` to make those variance calculations
+  repeatable.
+- **Confidence bounds**: Symmetric Wald bounds use a t distribution with the
+  design degrees of freedom when they are positive, and a normal approximation
+  when degrees of freedom are zero.
