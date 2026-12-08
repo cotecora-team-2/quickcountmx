@@ -108,7 +108,7 @@ taylor_estimation <- function(data_tbl, stratum, id_station, sampling_frame,
   if ("part" %in% party_names) {
     stop("A party column cannot be named 'part'.", call. = FALSE)
   }
-  if (!all(vapply(sample_data[party_names], is.numeric, logical(1)))) {
+  if (!all(purrr::map_lgl(sample_data[party_names], is.numeric))) {
     stop("All selected party vote-count columns must be numeric.",
          call. = FALSE)
   }
@@ -119,7 +119,8 @@ taylor_estimation <- function(data_tbl, stratum, id_station, sampling_frame,
   }
 
   vote_columns <- paste0(".qc_vote_", seq_along(party_names))
-  names(sample_data)[match(party_names, names(sample_data))] <- vote_columns
+  sample_data <- sample_data |>
+    dplyr::rename(dplyr::all_of(stats::setNames(party_names, vote_columns)))
 
   frame_data <- sampling_frame |>
     dplyr::ungroup() |>
@@ -153,10 +154,10 @@ taylor_estimation <- function(data_tbl, stratum, id_station, sampling_frame,
          call. = FALSE)
   }
 
-  frame_data$.qc_id <- as.character(frame_data$.qc_id)
-  sample_data$.qc_id <- as.character(sample_data$.qc_id)
-  frame_data$.qc_stratum <- as.character(frame_data$.qc_stratum)
-  sample_data$.qc_stratum <- as.character(sample_data$.qc_stratum)
+  frame_data <- frame_data |>
+    dplyr::mutate(dplyr::across(c(.qc_id, .qc_stratum), as.character))
+  sample_data <- sample_data |>
+    dplyr::mutate(dplyr::across(c(.qc_id, .qc_stratum), as.character))
   if (anyDuplicated(frame_data$.qc_id) ||
       anyDuplicated(sample_data$.qc_id)) {
     stop("Station IDs must remain unique after converting them to character.",
@@ -184,10 +185,10 @@ taylor_estimation <- function(data_tbl, stratum, id_station, sampling_frame,
   empty_strata <- sort(setdiff(frame_sizes$.qc_stratum, observed_strata))
 
   base_sample <- sample_data |>
-    dplyr::select(.qc_id, .qc_stratum, .qc_ln, dplyr::all_of(vote_columns))
-  base_sample$.qc_total_votes <- rowSums(
-    as.matrix(base_sample[vote_columns])
-  )
+    dplyr::select(.qc_id, .qc_stratum, .qc_ln, dplyr::all_of(vote_columns)) |>
+    dplyr::mutate(
+      .qc_total_votes = rowSums(dplyr::pick(dplyr::all_of(vote_columns)))
+    )
   if (sum(base_sample$.qc_total_votes) <= 0) {
     stop("The observed sample has zero total votes across selected parties.",
          call. = FALSE)
@@ -208,10 +209,9 @@ taylor_estimation <- function(data_tbl, stratum, id_station, sampling_frame,
   is_census <- length(empty_strata) == 0L &&
     all(stratum_sample_sizes$.qc_n == stratum_sample_sizes$.qc_N)
   if (is_census) {
-    party_totals <- vapply(
+    party_totals <- purrr::map_dbl(
       vote_columns,
-      function(column) sum(base_sample[[column]]),
-      numeric(1)
+      ~ sum(base_sample[[.x]])
     )
     total_votes <- sum(party_totals)
     party_estimates <- tibble::tibble(
@@ -292,17 +292,20 @@ taylor_estimation <- function(data_tbl, stratum, id_station, sampling_frame,
   observed_fits <- fit_design_ratios(observed_design)
   critical_value <- stats::qt(1 - (1 - conf_level) / 2, df = interval_df)
 
-  if (length(empty_strata) == 0L) {
-    return(
-      tibble::tibble(
-        party = observed_fits$party,
-        prop = 100 * observed_fits$estimate,
-        std_error = 100 * observed_fits$se,
-        inf = 100 * (observed_fits$estimate - critical_value * observed_fits$se),
-        sup = 100 * (observed_fits$estimate + critical_value * observed_fits$se)
+  format_estimates <- function(fits_tbl) {
+    fits_tbl |>
+      dplyr::transmute(
+        party = party,
+        prop = 100 * estimate,
+        std_error = 100 * se,
+        inf = prop - critical_value * std_error,
+        sup = prop + critical_value * std_error
       ) |>
-        dplyr::arrange(dplyr::desc(prop))
-    )
+      dplyr::arrange(dplyr::desc(prop))
+  }
+
+  if (length(empty_strata) == 0L) {
+    return(format_estimates(observed_fits))
   }
 
   if (length(observed_strata) == 1L) {
@@ -328,14 +331,13 @@ taylor_estimation <- function(data_tbl, stratum, id_station, sampling_frame,
     )
     collapsed_fits <- fit_design_ratios(collapsed_design)
     return(
-      tibble::tibble(
-        party = observed_fits$party,
-        prop = 100 * observed_fits$estimate,
-        std_error = 100 * collapsed_fits$se,
-        inf = 100 * (observed_fits$estimate - critical_value * collapsed_fits$se),
-        sup = 100 * (observed_fits$estimate + critical_value * collapsed_fits$se)
-      ) |>
-        dplyr::arrange(dplyr::desc(prop))
+      observed_fits |>
+        dplyr::select(party, estimate) |>
+        dplyr::left_join(
+          collapsed_fits |> dplyr::select(party, se),
+          by = "party"
+        ) |>
+        format_estimates()
     )
   }
 
@@ -356,7 +358,7 @@ taylor_estimation <- function(data_tbl, stratum, id_station, sampling_frame,
   )
   base_stratum_map <- stats::setNames(frame_sizes$.qc_stratum,
                                       frame_sizes$.qc_stratum)
-  collapse_results <- purrr::map(seq_len(n_collapses), function(draw_idx) {
+  collapse_results <- purrr::map_dfr(seq_len(n_collapses), function(draw_idx) {
     stratum_map <- base_stratum_map
     stratum_map[empty_strata] <- merge_draws[[draw_idx]]
     collapsed_sizes <- frame_sizes |>
@@ -379,22 +381,17 @@ taylor_estimation <- function(data_tbl, stratum, id_station, sampling_frame,
     fit_design_ratios(collapsed_design)
   })
 
-  est_matrix <- do.call(cbind, lapply(collapse_results, function(res) res$estimate))
-  var_matrix <- do.call(cbind, lapply(collapse_results, function(res) res$se^2))
-  rubin_se <- vapply(seq_len(nrow(observed_fits)), function(row_idx) {
-    mean_within <- mean(var_matrix[row_idx, ])
-    between <- stats::var(est_matrix[row_idx, ])
-    sqrt(mean_within + (1 + 1 / n_collapses) * between)
-  }, numeric(1))
+  rubin_se_tbl <- collapse_results |>
+    dplyr::group_by(party) |>
+    dplyr::summarise(
+      se = sqrt(mean(se^2) + (1 + 1 / n_collapses) * stats::var(estimate)),
+      .groups = "drop"
+    )
 
-  tibble::tibble(
-    party = observed_fits$party,
-    prop = 100 * observed_fits$estimate,
-    std_error = 100 * rubin_se,
-    inf = 100 * (observed_fits$estimate - critical_value * rubin_se),
-    sup = 100 * (observed_fits$estimate + critical_value * rubin_se)
-  ) |>
-    dplyr::arrange(dplyr::desc(prop))
+  observed_fits |>
+    dplyr::select(party, estimate) |>
+    dplyr::left_join(rubin_se_tbl, by = "party") |>
+    format_estimates()
 }
 
 
@@ -404,9 +401,10 @@ draw_empty_stratum_targets <- function(empty_strata, observed_strata,
     return(list())
   }
   draw_all <- function() {
-    lapply(seq_len(n_draws), function(i) {
-      sample(observed_strata, size = length(empty_strata), replace = TRUE)
-    })
+    purrr::map(
+      seq_len(n_draws),
+      ~ sample(observed_strata, size = length(empty_strata), replace = TRUE)
+    )
   }
   if (is.null(seed)) {
     return(draw_all())
