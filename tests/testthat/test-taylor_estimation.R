@@ -327,4 +327,68 @@ test_that("invalid and empty samples fail with useful errors", {
     ),
     "n_collapses"
   )
+
+  empty_stratum_name_frame <- dplyr::bind_rows(
+    taylor_frame,
+    taylor_frame |>
+      dplyr::mutate(station = station + 8, state = "")
+  )
+  expect_error(
+    taylor_estimation(
+      taylor_sample,
+      stratum = state,
+      id_station = station,
+      sampling_frame = empty_stratum_name_frame,
+      parties = party_a:party_b
+    ),
+    "empty strings"
+  )
+
+  empty_id_sample <- taylor_sample |>
+    dplyr::mutate(station = ifelse(station == 1, "", as.character(station)))
+  empty_id_frame <- taylor_frame |>
+    dplyr::mutate(station = ifelse(station == 1, "", as.character(station)))
+  expect_error(
+    taylor_estimation(
+      empty_id_sample,
+      stratum = state,
+      id_station = station,
+      sampling_frame = empty_id_frame,
+      parties = party_a:party_b
+    ),
+    "empty strings"
+  )
+})
+
+test_that("Barnard-Rubin degrees of freedom handle zero within-stratum variance", {
+  const_frame <- tibble::tibble(
+    station = 1:12,
+    state = rep(c("A", "B", "C"), each = 4),
+    ln = rep(100, 12),
+    party_a = rep(c(20, 80, 50), each = 4),
+    party_b = rep(c(80, 20, 50), each = 4)
+  )
+  const_sample <- const_frame[c(1, 2, 5, 6), ]
+
+  expect_warning(
+    estimates <- taylor_estimation(
+      const_sample,
+      stratum = state,
+      id_station = station,
+      sampling_frame = const_frame,
+      parties = party_a:party_b,
+      seed = 42,
+      n_collapses = 5L
+    ),
+    "no observed stations"
+  )
+
+  expect_true(all(is.finite(unlist(estimates[c("std_error", "inf", "sup")]))))
+  party_a_row <- estimates[estimates$party == "party_a", ]
+  expect_gt(party_a_row$std_error, 0)
+  expect_equal(
+    party_a_row$sup - party_a_row$prop,
+    stats::qt(0.975, df = 4) * party_a_row$std_error,
+    tolerance = 1e-8
+  )
 })

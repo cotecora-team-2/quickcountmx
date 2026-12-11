@@ -158,6 +158,12 @@ taylor_estimation <- function(data_tbl, stratum, id_station, sampling_frame,
     dplyr::mutate(dplyr::across(c(.qc_id, .qc_stratum), as.character))
   sample_data <- sample_data |>
     dplyr::mutate(dplyr::across(c(.qc_id, .qc_stratum), as.character))
+  if (any(!nzchar(frame_data$.qc_id)) || any(!nzchar(frame_data$.qc_stratum))) {
+    stop("Frame station IDs and strata cannot be empty strings.", call. = FALSE)
+  }
+  if (any(!nzchar(sample_data$.qc_id)) || any(!nzchar(sample_data$.qc_stratum))) {
+    stop("Sample station IDs and strata cannot be empty strings.", call. = FALSE)
+  }
   if (anyDuplicated(frame_data$.qc_id) ||
       anyDuplicated(sample_data$.qc_id)) {
     stop("Station IDs must remain unique after converting them to character.",
@@ -268,7 +274,7 @@ taylor_estimation <- function(data_tbl, stratum, id_station, sampling_frame,
   )
 
   fit_design_ratios <- function(design) {
-    purrr::pmap_dfr(ratio_specs, function(numerator, denominator, party) {
+    purrr::pmap(ratio_specs, function(numerator, denominator, party) {
       ratio_fit <- survey::svyratio(
         numerator = stats::as.formula(paste0("~", numerator)),
         denominator = stats::as.formula(paste0("~", denominator)),
@@ -286,26 +292,33 @@ taylor_estimation <- function(data_tbl, stratum, id_station, sampling_frame,
         estimate = estimate,
         se = standard_error
       )
-    })
+    }) |>
+      purrr::list_rbind()
   }
 
   observed_fits <- fit_design_ratios(observed_design)
-  critical_value <- stats::qt(1 - (1 - conf_level) / 2, df = interval_df)
 
   format_estimates <- function(fits_tbl) {
     fits_tbl |>
-      dplyr::transmute(
+      dplyr::mutate(
         party = party,
         prop = 100 * estimate,
         std_error = 100 * se,
-        inf = prop - critical_value * std_error,
-        sup = prop + critical_value * std_error
+        .qc_crit = stats::qt(1 - (1 - conf_level) / 2, df = .qc_df),
+        inf = prop - .qc_crit * std_error,
+        sup = prop + .qc_crit * std_error,
+        .keep = "none"
       ) |>
+      dplyr::select(party, prop, std_error, inf, sup) |>
       dplyr::arrange(dplyr::desc(prop))
   }
 
   if (length(empty_strata) == 0L) {
-    return(format_estimates(observed_fits))
+    return(
+      observed_fits |>
+        dplyr::mutate(.qc_df = interval_df) |>
+        format_estimates()
+    )
   }
 
   if (length(observed_strata) == 1L) {
@@ -337,6 +350,7 @@ taylor_estimation <- function(data_tbl, stratum, id_station, sampling_frame,
           collapsed_fits |> dplyr::select(party, se),
           by = "party"
         ) |>
+        dplyr::mutate(.qc_df = interval_df) |>
         format_estimates()
     )
   }
@@ -356,17 +370,17 @@ taylor_estimation <- function(data_tbl, stratum, id_station, sampling_frame,
   merge_draws <- draw_empty_stratum_targets(
     empty_strata, observed_strata, n_draws = n_collapses, seed = seed
   )
-  base_stratum_map <- stats::setNames(frame_sizes$.qc_stratum,
-                                      frame_sizes$.qc_stratum)
-  collapse_results <- purrr::map_dfr(seq_len(n_collapses), function(draw_idx) {
-    stratum_map <- base_stratum_map
-    stratum_map[empty_strata] <- merge_draws[[draw_idx]]
+  collapse_results <- purrr::map(seq_len(n_collapses), function(draw_idx) {
+    stratum_map_tbl <- tibble::tibble(
+      .qc_stratum = c(observed_strata, empty_strata),
+      .qc_collapsed_stratum = c(observed_strata, merge_draws[[draw_idx]])
+    )
     collapsed_sizes <- frame_sizes |>
-      dplyr::mutate(.qc_collapsed_stratum = unname(stratum_map[.qc_stratum])) |>
+      dplyr::left_join(stratum_map_tbl, by = ".qc_stratum") |>
       dplyr::group_by(.qc_collapsed_stratum) |>
       dplyr::summarise(.qc_N = sum(.qc_N), .groups = "drop")
     collapsed_design_data <- base_sample |>
-      dplyr::mutate(.qc_collapsed_stratum = unname(stratum_map[.qc_stratum])) |>
+      dplyr::left_join(stratum_map_tbl, by = ".qc_stratum") |>
       dplyr::left_join(collapsed_sizes, by = ".qc_collapsed_stratum") |>
       dplyr::select(.qc_id, .qc_stratum = .qc_collapsed_stratum,
                     .qc_N, .qc_ln, .qc_total_votes,
@@ -379,19 +393,44 @@ taylor_estimation <- function(data_tbl, stratum, id_station, sampling_frame,
       nest = TRUE
     )
     fit_design_ratios(collapsed_design)
-  })
+  }) |>
+    purrr::list_rbind()
 
   rubin_se_tbl <- collapse_results |>
     dplyr::group_by(party) |>
     dplyr::summarise(
-      se = sqrt(mean(se^2) + (1 + 1 / n_collapses) * stats::var(estimate)),
+      .qc_within = mean(se^2),
+      .qc_between = stats::var(estimate),
+      se = sqrt(.qc_within + (1 + 1 / n_collapses) * .qc_between),
+      .qc_df = barnard_rubin_df(
+        mean_within = .qc_within,
+        between = .qc_between,
+        n_imputations = n_collapses,
+        complete_df = interval_df
+      ),
       .groups = "drop"
-    )
+    ) |>
+    dplyr::select(party, se, .qc_df)
 
   observed_fits |>
     dplyr::select(party, estimate) |>
     dplyr::left_join(rubin_se_tbl, by = "party") |>
     format_estimates()
+}
+
+
+barnard_rubin_df <- function(mean_within, between, n_imputations, complete_df) {
+  total_var <- mean_within + (1 + 1 / n_imputations) * between
+  if (between <= 0 || total_var <= 0) {
+    return(complete_df)
+  }
+  lambda <- (1 + 1 / n_imputations) * between / total_var
+  nu_old <- (n_imputations - 1) / (lambda^2)
+  if (!is.finite(complete_df) || mean_within <= 0) {
+    return(nu_old)
+  }
+  nu_obs <- ((complete_df + 1) / (complete_df + 3)) * complete_df * (1 - lambda)
+  (nu_old * nu_obs) / (nu_old + nu_obs)
 }
 
 

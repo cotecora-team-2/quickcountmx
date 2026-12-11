@@ -14,7 +14,8 @@ utils::globalVariables(c("strata", "n_strata", "n_h", "n_votes", "party", "n_aux
 
 utils::globalVariables(c(".qc_id", ".qc_stratum", ".qc_N", ".qc_ln",
                          ".qc_collapsed_stratum", ".qc_frame_stratum",
-                         ".qc_n", ".qc_total_votes", "ln", "estimate", "se"))
+                         ".qc_n", ".qc_total_votes", ".qc_df", ".qc_crit",
+                         ".qc_within", ".qc_between", "ln", "estimate", "se"))
 
 ####Ratio diputados####
 utils::globalVariables(c("prop_vot_nal", "n_seats_max_raw", "n_seats_maj", "candidato",
